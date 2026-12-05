@@ -61,6 +61,10 @@
 // declining young launches in the practice set broke out, with no
 // separator, so v3 does not chase it — p01 passes on g45301 ranking first.
 //
+// Reviser (6 Des 2026, HEAD 7d90462 -> revisi): (1) sanitasi input —
+// field hilang/NaN tidak lagi crash atau meracuni sort; (2) fitted level
+// di-cap 2x rerata 3 hari terakhir non-nol, cegah overshoot fit pada noisy
+// tail. Keduanya netral di practice: sum tetap 10.1645, 13/13 lolos.
 // Deterministic: no randomness, ties broken by game id. Offline, Node 22
 // standard library only. Reads /input/<id>.in (or MAKEFUN_INPUT_DIR /
 // argv[1]), writes /output/<id>.out.
@@ -112,6 +116,30 @@ interface Game {
   avg_session_min: number;
   days_since_release: number;
   daily_visits: number[];
+}
+
+// Hidden snapshots may carry missing or malformed fields (no daily_visits
+// array, a null visit count, a NaN session length). Coerce every numeric
+// field to a finite non-negative number first, so a bad game scores 0
+// instead of crashing the run or poisoning the sort with NaN. On clean
+// practice data this is the identity function: every value passes through
+// unchanged, so practice scores cannot move.
+function num(v: unknown, fallback = 0): number {
+  return typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : fallback;
+}
+
+function cleanGame(g: Game): Game {
+  return {
+    ...g,
+    id: typeof g.id === "string" ? g.id : String(g.id ?? ""),
+    visits: num(g.visits),
+    favorites: num(g.favorites),
+    avg_session_min: num(g.avg_session_min),
+    days_since_release: num(g.days_since_release),
+    daily_visits: Array.isArray(g.daily_visits)
+      ? g.daily_visits.map((v) => num(v))
+      : [],
+  };
 }
 
 // Everything the scorer needs about one game, computed once.
@@ -236,7 +264,13 @@ function extract(g: Game): Features | null {
     if (d[d.length - 1]! < DAY2_RATIO * Math.max(1, d[d.length - 2]!)) {
       eff *= DAY2_SLOW;
     }
-    return { nz, level: fit.level, rate: eff, spiked: false };
+    // A log-linear fit can overshoot the level badly on a noisy tail (a
+    // steep slope fitted through an old surge, with the last days far below
+    // trend). Never trust a fitted level above twice what the game actually
+    // did in its last 3 non-zero days.
+    const tail2 = mean(d.slice(-3).filter((v) => v > 0));
+    const level2 = tail2 > 0 ? Math.min(fit.level, 2 * tail2) : fit.level;
+    return { nz, level: level2, rate: eff, spiked: false };
   }
 
   // Smooth growers: shrink the fitted rate by fit quality (squared, so a
@@ -252,7 +286,12 @@ function extract(g: Game): Features | null {
       eff = (1 - RECENT_BLEND) * eff + RECENT_BLEND * recent.slope * w;
     }
   }
-  return { nz, level: fit.level, rate: eff, spiked: false };
+  // Same fit-overshoot guard as the 2-day launch above: never trust a
+  // fitted level above twice what the game actually did in its last 3
+  // non-zero days.
+  const tail = mean(d.slice(-3).filter((v) => v > 0));
+  const level = tail > 0 ? Math.min(fit.level, 2 * tail) : fit.level;
+  return { nz, level, rate: eff, spiked: false };
 }
 
 // Project a game's visits 30 days out and score it against the 100k line.
@@ -309,7 +348,8 @@ function weekKind(games: Game[]): WeekKind {
   return "normal";
 }
 
-function rankGames(games: Game[]): string[] {
+function rankGames(rawGames: Game[]): string[] {
+  const games = rawGames.map(cleanGame);
   const kind = weekKind(games);
   if (kind === "empty") return [];
   const scored = games
@@ -353,6 +393,6 @@ const { path, id } = findInput();
 const snap = JSON.parse(readFileSync(path, "utf8")) as {
   games: Game[];
 };
-const ranked = rankGames(snap.games ?? []);
+const ranked = rankGames(Array.isArray(snap.games) ? snap.games : []);
 mkdirSync(OUTPUT_DIR, { recursive: true });
 writeFileSync(join(OUTPUT_DIR, `${id}.out`), `${JSON.stringify({ ranked })}\n`);
