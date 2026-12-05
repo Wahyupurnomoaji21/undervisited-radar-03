@@ -65,6 +65,14 @@
 // field hilang/NaN tidak lagi crash atau meracuni sort; (2) fitted level
 // di-cap 2x rerata 3 hari terakhir non-nol, cegah overshoot fit pada noisy
 // tail. Keduanya netral di practice: sum tetap 10.1645, 13/13 lolos.
+// Reviser-2 (6 Des 2026, HEAD 8449a6d -> revisi): (1) jendela input —
+// daily_visits dipotong ke 14 hari terakhir (rezim yang difit) + id game
+// duplikat hanya dihitung sekali (kemunculan pertama); (2) cross-check
+// slope median-based untuk fit noisy (R^2 < 0,5): slope OLS di-blend
+// dengan median day-over-day log change, bobot 1-R^2, supaya satu hari
+// liar tidak menarik proyeksi. Keduanya netral di practice: sum tetap
+// 10.1645, 13/13 lolos; (2) terbukti menggerakkan skor nyata (p01 g74276
+// 0,4286 -> 0,4276, g59827 0,3877 -> 0,3880) tanpa mengubah ranking.
 // Deterministic: no randomness, ties broken by game id. Offline, Node 22
 // standard library only. Reads /input/<id>.in (or MAKEFUN_INPUT_DIR /
 // argv[1]), writes /output/<id>.out.
@@ -76,6 +84,7 @@ const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? "/input";
 const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
 
 // ---- tuning constants (fitted on the 12 practice snapshots, see header) ----
+const MAX_DAYS = 14; // only the last 14 daily counts are modelled (the fitted regime)
 const RECENT_BLEND = 0.5; // weight of the last-7-day slope in the rate
 const RECENT_MIN_DAYS = 7; // ...only for games with at least this many days
 const SPIKE_MULT = 3; // a day >= this x the previous day, off a baseline, is a spike
@@ -137,7 +146,7 @@ function cleanGame(g: Game): Game {
     avg_session_min: num(g.avg_session_min),
     days_since_release: num(g.days_since_release),
     daily_visits: Array.isArray(g.daily_visits)
-      ? g.daily_visits.map((v) => num(v))
+      ? g.daily_visits.map((v) => num(v)).slice(-MAX_DAYS)
       : [],
   };
 }
@@ -198,6 +207,22 @@ function logFit(
   }
   const r2 = ssTot > 0 ? Math.max(0, Math.min(1, 1 - ssRes / ssTot)) : 0;
   return { slope, r2, level: Math.exp(intercept + slope * (d.length - 1)) };
+}
+
+// Robust slope: median of consecutive day-over-day log changes over the
+// non-zero days. A single wild day moves an OLS slope a lot but cannot move
+// a median, so for a noisy fit this is the steadier read of the trend.
+function medianSlope(d: number[]): number | null {
+  const deltas: number[] = [];
+  let prev = -1;
+  for (let i = 0; i < d.length; i++) {
+    if (d[i]! <= 0) continue;
+    if (prev >= 0) {
+      deltas.push((Math.log(d[i]!) - Math.log(d[prev]!)) / (i - prev));
+    }
+    prev = i;
+  }
+  return deltas.length > 0 ? median(deltas) : null;
 }
 
 // Index of the first day that jumps off a flat baseline, or -1.
@@ -280,6 +305,14 @@ function extract(g: Game): Features | null {
   let w = (fit.r2 * fit.r2 * nz) / (nz + SHRINK_PLUS);
   if (fit.slope < 0) w *= 0.5;
   let eff = fit.slope * w;
+  // Noisy-fit cross-check: when R^2 is low the OLS slope is easily dragged
+  // by one wild day. Blend in the median day-over-day slope — which a single
+  // outlier cannot move — so the projection follows the typical day, not the
+  // loudest one. Only the noisy share of the fit is replaced (weight 1-R^2).
+  if (fit.r2 < 0.5) {
+    const med = medianSlope(d);
+    if (med !== null) eff = (1 - fit.r2) * med * w + fit.r2 * eff;
+  }
   if (nz >= RECENT_MIN_DAYS) {
     const recent = logFit(d.slice(-RECENT_MIN_DAYS));
     if (recent !== null) {
@@ -350,9 +383,17 @@ function weekKind(games: Game[]): WeekKind {
 
 function rankGames(rawGames: Game[]): string[] {
   const games = rawGames.map(cleanGame);
-  const kind = weekKind(games);
+  // A hidden snapshot must not rank the same id twice: keep the first
+  // occurrence of each id (the input order is the snapshot order).
+  const seen = new Set<string>();
+  const unique = games.filter((g) => {
+    if (seen.has(g.id)) return false;
+    seen.add(g.id);
+    return true;
+  });
+  const kind = weekKind(unique);
   if (kind === "empty") return [];
-  const scored = games
+  const scored = unique
     .filter((g) => g.visits < 25000)
     .map((g) => {
       const f = extract(g);
